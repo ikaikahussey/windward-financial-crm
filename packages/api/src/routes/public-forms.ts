@@ -255,10 +255,14 @@ router.post('/schedule', async (req: Request, res: Response) => {
       .from(contacts)
       .where(eq(contacts.id, lead.contactId))
       .limit(1);
-    const bookingUrl = bookingLink(row?.token) || null;
-    void sendBookingInvite(lead.contactId, { force: true }).catch((err) =>
-      console.error('Booking invite error:', err),
-    );
+    // The link is the client's only credential. For someone already in the CRM
+    // it goes only by text to the number on file, never back to the browser.
+    const bookingUrl = lead.isNew ? bookingLink(row?.token) || null : null;
+    if (lead.phoneConfirmed) {
+      void sendBookingInvite(lead.contactId, { force: true }).catch((err) =>
+        console.error('Booking invite error:', err),
+      );
+    }
 
     return res.status(201).json({
       message: 'Appointment request received!',

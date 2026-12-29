@@ -2,7 +2,7 @@ import { db } from '../db';
 import { contacts, leadScoreHistory, pipelineEntries } from '../db/schema';
 import { eq, desc, sql } from 'drizzle-orm';
 import type { JobContext } from './job-runner';
-import { sendBookingInvite } from './booking';
+import { getAutomationSince, sendBookingInvite } from './booking';
 
 /**
  * Score a contact 0–100 based on their profile data, returning both the
@@ -184,6 +184,7 @@ export async function rescoreAllLeads(
   ctx?: JobContext,
 ): Promise<{ scored: number; autoBooked: number; averageScore: number; hotCount: number }> {
   const allContacts = await db.select().from(contacts);
+  const automationSince = await getAutomationSince();
 
   let scored = 0;
   let autoBooked = 0;
@@ -225,9 +226,11 @@ export async function rescoreAllLeads(
           .limit(1);
 
         // A hot lead who has not booked gets their booking link by text (once).
-        // The stage changes only when they actually pick a time.
+        // The stage changes only when they actually pick a time. Contacts who
+        // were in the CRM before booking texts went live are not texted.
         const earlyStages = new Set(['New Lead', 'Contacted']);
-        if (latestStage && earlyStages.has(latestStage.pipelineStage)) {
+        const isRecent = automationSince !== null && c.createdAt >= automationSince;
+        if (isRecent && latestStage && earlyStages.has(latestStage.pipelineStage)) {
           const invite = await sendBookingInvite(c.id);
           if (invite.sent) {
             autoBooked++;

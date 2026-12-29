@@ -519,7 +519,8 @@ Each contact has a private token and two pages served by the API: a booking page
 - Booking creates the appointment, moves the contact to Consultation Scheduled, texts a confirmation, texts the rep, and emails the rep a calendar invite (`.ics`). Clients reschedule or cancel from the same link.
 - Reminders by text 24 hours and 1 hour before. Marking an appointment No Show texts a rebooking link.
 - New leads who have not booked or been reached get the booking link by text once, after a configurable delay, 8am–8pm only. Hot leads get it at the daily scoring run. (The old "auto-book" only relabeled the stage; it is removed.)
-- The website appointment form no longer books an unchecked time; it texts the booking link and returns `bookingUrl`.
+- Automatic nudges, hot-lead links, and reminders cover only contacts and appointments created after the feature went live (`app_settings` key `booking.automation_since`, set by migration 0011). People already in the CRM are not texted by the deploy.
+- The website appointment form no longer books an unchecked time; it texts the booking link and returns `bookingUrl` for new contacts. For an existing contact, the link goes only by text to the number on file; a different number typed in a public form is noted, not saved over it.
 - Welcome text template gains `{{booking_link}}` and `{{intake_link}}`.
 
 **Intake** (`services/intake.ts`): employer, years of service, ERS plan, life insurance, optional salary and 403(b) balance, goals. Saved to the contact; the lead is re-scored immediately.

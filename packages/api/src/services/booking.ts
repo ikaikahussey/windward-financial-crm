@@ -83,6 +83,7 @@ export const BOOKING_MESSAGE_VARIABLES = [
 ] as const;
 
 const KEY = 'booking.config';
+export const AUTOMATION_SINCE_KEY = 'booking.automation_since';
 const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
 
 export async function getBookingConfig(): Promise<BookingConfig> {
@@ -98,6 +99,21 @@ export async function getBookingConfig(): Promise<BookingConfig> {
   } catch {
     return DEFAULT_BOOKING_CONFIG;
   }
+}
+
+/**
+ * When automated booking texts went live (set once by migration 0011).
+ * Contacts and appointments older than this get no automatic nudges, hot-lead
+ * invites, or reminders. Null (missing or unreadable) means send none.
+ */
+export async function getAutomationSince(): Promise<Date | null> {
+  const [row] = await db
+    .select({ value: appSettings.value })
+    .from(appSettings)
+    .where(eq(appSettings.key, AUTOMATION_SINCE_KEY))
+    .limit(1);
+  const since = row ? new Date(row.value) : null;
+  return since && !Number.isNaN(since.getTime()) ? since : null;
 }
 
 /** Returns an error message, or null when the config is valid. */
@@ -552,6 +568,8 @@ export function withinTextingHours(now: Date, timeZone: string): boolean {
 
 /** Text 24-hour and 1-hour reminders for upcoming consultations. */
 export async function sendAppointmentReminders(now = new Date()): Promise<number> {
+  const since = await getAutomationSince();
+  if (!since) return 0;
   const config = await getBookingConfig();
   let sent = 0;
 
@@ -568,6 +586,7 @@ export async function sendAppointmentReminders(now = new Date()): Promise<number
         and(
           eq(appointments.status, 'Scheduled'),
           isNull(w.column),
+          gte(appointments.createdAt, since),
           gt(appointments.startTime, new Date(now.getTime() + w.from)),
           lte(appointments.startTime, new Date(now.getTime() + w.to)),
         ),
@@ -594,6 +613,8 @@ export async function sendAppointmentReminders(now = new Date()): Promise<number
 export async function sendBookingNudges(now = new Date()): Promise<number> {
   const config = await getBookingConfig();
   if (!config.nudgeAfterMinutes || !withinTextingHours(now, config.timezone)) return 0;
+  const since = await getAutomationSince();
+  if (!since) return 0;
 
   const candidates = await db
     .select({ id: contacts.id })
@@ -604,6 +625,7 @@ export async function sendBookingNudges(now = new Date()): Promise<number> {
         eq(contacts.smsOptOut, false),
         lte(contacts.createdAt, new Date(now.getTime() - config.nudgeAfterMinutes * 60_000)),
         gte(contacts.createdAt, new Date(now.getTime() - 7 * 86_400_000)),
+        gte(contacts.createdAt, since),
       ),
     );
 

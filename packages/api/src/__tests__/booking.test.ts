@@ -28,6 +28,7 @@ import {
   buildInvite,
   computeSlots,
   getAvailability,
+  AUTOMATION_SINCE_KEY,
   sendAppointmentReminders,
   sendBookingNudges,
   validateBookingConfig,
@@ -35,6 +36,7 @@ import {
 } from '../services/booking';
 import { currentStage } from '../services/stage-events';
 import { sendContactSms } from '../services/sms';
+import { rescoreAllLeads } from '../services/lead-scoring';
 import { sendWelcomeText } from '../services/welcome-text';
 import { requireAuth, requireAdmin } from '../middleware/auth';
 import clientSelfServeRoutes from '../routes/client-self-serve';
@@ -102,6 +104,14 @@ function makeApp(role: string | null = 'admin') {
   return app;
 }
 
+async function setSince(date: Date) {
+  const value = date.toISOString();
+  await db
+    .insert(appSettings)
+    .values({ key: AUTOMATION_SINCE_KEY, value })
+    .onConflictDoUpdate({ target: appSettings.key, set: { value } });
+}
+
 const textsTo = (phone: string | null) =>
   sendSpy.mock.calls.filter((c) => c[1] === `+1${(phone ?? '').replace(/\D/g, '')}`).map((c) => c[2]);
 
@@ -109,6 +119,8 @@ beforeAll(async () => {
   process.env.API_PUBLIC_URL = 'https://api.example.test';
   savedSettings = await db.select().from(appSettings).where(eq(appSettings.key, 'booking.config'));
   await db.delete(appSettings).where(eq(appSettings.key, 'booking.config'));
+  savedSettings.push(...(await db.select().from(appSettings).where(eq(appSettings.key, AUTOMATION_SINCE_KEY))));
+  await setSince(new Date(Date.now() - 30 * 86_400_000));
 
   const existing = await db.select({ id: users.id }).from(users).where(eq(users.isLeadRep, true));
   preexistingLeadRepIds = existing.map((u) => u.id);
@@ -155,7 +167,7 @@ afterAll(async () => {
   }
   await db.delete(emailTemplates).where(eq(emailTemplates.id, templateId));
   await db.delete(quoPhoneNumbers).where(eq(quoPhoneNumbers.quoPhoneNumberId, `PNbk${uniq}`));
-  await db.delete(appSettings).where(eq(appSettings.key, 'booking.config'));
+  await db.delete(appSettings).where(inArray(appSettings.key, ['booking.config', AUTOMATION_SINCE_KEY]));
   await db.delete(users).where(eq(users.id, rep.id));
   if (savedSettings.length) await db.insert(appSettings).values(savedSettings);
   if (preexistingLeadRepIds.length) {
@@ -444,6 +456,44 @@ describe('reminders and nudges', () => {
   });
 });
 
+describe('people already in the CRM at launch', () => {
+  it('get no nudge, reminder, or hot-lead link; people added after do', async () => {
+    const tz = DEFAULT_BOOKING_CONFIG.timezone;
+    const today = new Date();
+    const noon = zonedToUtc(today.getUTCFullYear(), today.getUTCMonth() + 1, today.getUTCDate(), 12, 0, tz);
+    const launch = new Date(noon.getTime() - 3 * 3_600_000);
+    const hot = { employmentType: 'DOE Teacher', yearsOfService: 25, lifeInsuranceStatus: 'None', leadSource: 'Referral' } as const;
+    const before = await makeLead(70, { createdAt: new Date(launch.getTime() - 3_600_000) });
+    const after = await makeLead(71, { createdAt: new Date(launch.getTime() + 3_600_000) });
+    const hotBefore = await makeLead(72, { createdAt: new Date(launch.getTime() - 3_600_000), stage: 'Contacted' });
+    const hotAfter = await makeLead(73, { createdAt: new Date(launch.getTime() + 3_600_000), stage: 'Contacted' });
+    await db.update(contacts).set(hot).where(inArray(contacts.id, [hotBefore.id, hotAfter.id]));
+    const apptBefore = await makeLead(74, { stage: 'Consultation Scheduled' });
+    await db.insert(appointments).values({
+      contactId: apptBefore.id,
+      agentId: rep.id,
+      startTime: new Date(noon.getTime() + 40 * 60_000),
+      endTime: new Date(noon.getTime() + 70 * 60_000),
+      status: 'Scheduled',
+      createdAt: new Date(launch.getTime() - 3_600_000),
+    });
+
+    await setSince(launch);
+    try {
+      await sendBookingNudges(noon);
+      await sendAppointmentReminders(noon);
+      await rescoreAllLeads(null);
+      expect(textsTo(before.phone)).toHaveLength(0);
+      expect(textsTo(hotBefore.phone)).toHaveLength(0);
+      expect(textsTo(apptBefore.phone)).toHaveLength(0);
+      expect(textsTo(after.phone)).toHaveLength(1);
+      expect(textsTo(hotAfter.phone)).toHaveLength(1);
+    } finally {
+      await setSince(new Date(Date.now() - 30 * 86_400_000));
+    }
+  });
+});
+
 describe('inbound texts and calls', () => {
   const app = () => makeApp(null);
   const inbound = (from: string, body: string) =>
@@ -592,6 +642,34 @@ describe('staff actions move the pipeline', () => {
     await vi.waitFor(() => expect(textsTo(phone).some((t) => t.includes('Pick a time'))).toBe(true));
     const [row] = await db.select().from(contacts).where(eq(contacts.id, res.body.contactId));
     expect(row.notes).toContain('Preferred date: 2030-01-01');
+  });
+});
+
+describe('website appointment form for an existing contact', () => {
+  const send = (body: Record<string, unknown>) =>
+    request(makeApp(null))
+      .post('/api/public/schedule')
+      .send({ firstName: 'Lani', lastName: 'Again', ...body });
+
+  it('does not reveal the booking link or text it to a new number', async () => {
+    const c = await makeLead(80);
+    const other = '(808) 599-4321';
+    const res = await send({ email: c.email, phone: other });
+    expect(res.status).toBe(201);
+    expect(res.body.bookingUrl).toBeNull();
+    await new Promise((r) => setTimeout(r, 200));
+    expect(textsTo(other)).toHaveLength(0);
+    expect(textsTo(c.phone)).toHaveLength(0);
+    const [row] = await db.select().from(contacts).where(eq(contacts.id, c.id));
+    expect(row.phone).toBe(c.phone);
+    expect(row.notes).toContain(`Different phone given: ${other}`);
+  });
+
+  it('texts the link to the number on file when it matches', async () => {
+    const c = await makeLead(81);
+    const res = await send({ email: c.email, phone: (c.phone ?? '').replace(/\D/g, '') });
+    expect(res.body.bookingUrl).toBeNull();
+    await vi.waitFor(() => expect(textsTo(c.phone).some((t) => t.includes('/b/'))).toBe(true));
   });
 });
 
