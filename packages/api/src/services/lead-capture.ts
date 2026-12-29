@@ -4,6 +4,7 @@ import { eq } from 'drizzle-orm';
 import { processStageChange } from './automation';
 import { assignRep } from './rep-assignment';
 import { sendWelcomeText } from './welcome-text';
+import { toE164 } from './phone';
 
 interface LeadData {
   firstName: string;
@@ -68,7 +69,7 @@ export function normalizeLead(data: LeadData): LeadData {
 
 export async function createOrUpdateLead(
   input: LeadData
-): Promise<{ contactId: number; isNew: boolean }> {
+): Promise<{ contactId: number; isNew: boolean; phoneConfirmed: boolean }> {
   const data = normalizeLead(input);
   // 1. Check if contact exists by email
   const existing = await db
@@ -81,10 +82,20 @@ export async function createOrUpdateLead(
     // 2. Existing contact — update fields and log activity
     const contact = existing[0];
 
+    // Public forms are unauthenticated and matched by email alone, so a number
+    // typed there must not replace the one on file: automated texts carry the
+    // contact's private booking link. A different number goes in the notes.
+    const given = toE164(data.phone);
+    const onFile = toE164(contact.phone);
+    const phoneConfirmed = Boolean(onFile) && (!data.phone || given === onFile);
+    if (contact.phone && data.phone && given !== onFile) {
+      data.notes = [data.notes, `Different phone given: ${data.phone}`].filter(Boolean).join('\n');
+    }
+
     await db
       .update(contacts)
       .set({
-        phone: data.phone ?? contact.phone,
+        phone: contact.phone || data.phone,
         employmentType: data.employmentType ?? contact.employmentType,
         employerSchool: data.employerSchool ?? contact.employerSchool,
         yearsOfService: data.yearsOfService ?? contact.yearsOfService,
@@ -114,7 +125,7 @@ export async function createOrUpdateLead(
       await upsertNewsletterSubscriber(data.email, data.firstName, contact.id);
     }
 
-    return { contactId: contact.id, isNew: false };
+    return { contactId: contact.id, isNew: false, phoneConfirmed };
   }
 
   // 3. New contact — create contact, pipeline entry, and activity
@@ -165,7 +176,7 @@ export async function createOrUpdateLead(
     );
   }
 
-  return { contactId: newContact.id, isNew: true };
+  return { contactId: newContact.id, isNew: true, phoneConfirmed: true };
 }
 
 async function upsertNewsletterSubscriber(

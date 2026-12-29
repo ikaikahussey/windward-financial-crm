@@ -71,6 +71,20 @@
       "when": 1778300000000,
       "tag": "0009_welcome_text_settings",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1778400000000,
+      "tag": "0010_booking_intake",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1778500000000,
+      "tag": "0011_booking_automation_since",
+      "breakpoints": true
     }
   ]
 }
